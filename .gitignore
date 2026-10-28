@@ -1,0 +1,27 @@
+# SwiftPM build products
+.build/
+.swiftpm/
+Package.resolved
+
+# The packaged app
+build/
+
+# Xcode
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+
+# macOS
+.DS_Store
+
+# Reverse-engineering working files.
+#
+# Excluded deliberately, not just for size. `out/` holds Ghidra pseudocode
+# decompiled from BetterDisplay's shipped binary, and the PDF is the report
+# written from it. Both are derivative works of someone else's commercial,
+# copyrighted software; republishing them is a different act from writing
+# your own implementation against Apple's APIs, which is what this repository
+# contains. Nothing in Sources/ is copied from that binary.
+out/
+*.pdf
