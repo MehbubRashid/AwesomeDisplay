@@ -153,7 +153,15 @@ public enum DisplayArrangement {
 
     /// Turn a display off without unplugging it. It stays connected but leaves
     /// the desktop, and its windows move elsewhere.
-    public static func setEnabled(_ enabled: Bool, for display: CGDirectDisplayID) throws {
+    ///
+    /// `option` defaults to `.forSession`, which is right for a person typing a
+    /// command. Pass `.forAppOnly` when the change should not outlive the
+    /// calling process: if it quits or crashes, macOS turns the display back
+    /// on by itself, so a dark monitor can never be left behind.
+    public static func setEnabled(
+        _ enabled: Bool, for display: CGDirectDisplayID,
+        option: CGConfigureOption = .forSession
+    ) throws {
         var configuration: CGDisplayConfigRef?
         let begin = CGBeginDisplayConfiguration(&configuration)
         guard begin == .success, let configuration else {
@@ -166,9 +174,9 @@ public enum DisplayArrangement {
             CGCancelDisplayConfiguration(configuration)
             throw error
         }
-        // For-session only: a display that does not come back should be back
-        // after a logout rather than permanently gone.
-        let complete = CGCompleteDisplayConfiguration(configuration, .forSession)
+        // Never permanent: a display that does not come back should be back
+        // after a logout (or, with `.forAppOnly`, when the caller exits).
+        let complete = CGCompleteDisplayConfiguration(configuration, option)
         guard complete == .success else {
             throw DisplayError.apiFailure(
                 call: "CGCompleteDisplayConfiguration", status: complete.rawValue)

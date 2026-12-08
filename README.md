@@ -32,6 +32,11 @@ the free version, because there is no other version.
   late-night work on a panel that will not go dark enough.
 - **Night Shift, True Tone, colour inversion, rotation, underscan, HDR toggle,
   XDR reference presets**, and save/restore of your display arrangement.
+- **Lid-closed mode for always-on Macs.** Close the lid and external monitors
+  go dark (no signal, so they drop into standby) while a hidden screen keeps a
+  desktop alive for remote access -- Jump Desktop, Screen Sharing, automation.
+  Open the lid and everything comes back. With no monitor connected it stays
+  out of the way, and if the app quits macOS turns the monitor back on itself.
 - **A full command-line tool** alongside the menu-bar app, so everything is
   scriptable.
 

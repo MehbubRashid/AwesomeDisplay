@@ -43,6 +43,8 @@ struct GlobalControls: View {
                     .controlSize(.small)
                 }
             }
+
+            LidHeadlessRow(mode: store.lidMode)
         }
         .padding(.horizontal, Theme.horizontalPadding)
         .padding(.vertical, 12)

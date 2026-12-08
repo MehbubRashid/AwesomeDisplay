@@ -76,6 +76,10 @@ final class DisplayStore: ObservableObject {
     private var virtualChangeObserver: Any?
     private let brightnessWriter = BrightnessWriter()
 
+    /// "Lid closed" mode. Owned here so it lives as long as the app and can
+    /// report into the same problem banner as everything else.
+    let lidMode: LidHeadlessMode
+
     private var reconfigurationObserver: AnyCancellable?
     private var refreshTimer: Timer?
     /// The in-flight mechanism probe. Opening the popover calls `reload`, and
@@ -86,7 +90,9 @@ final class DisplayStore: ObservableObject {
     private var loadTask: Task<Void, Never>?
 
     init() {
+        lidMode = LidHeadlessMode()
         reconcileVirtualDisplays()
+        lidMode.reportProblem = { [weak self] error in self?.report(error) }
         DisplayReconfiguration.start()
 
         // Another process editing the saved set only reaches us through a

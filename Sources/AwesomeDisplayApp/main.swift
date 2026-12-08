@@ -105,6 +105,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // cleans both up on exit, but doing it here means the screen is back
         // to normal before the app disappears rather than a moment after.
         try? GammaController.resetAll()
+        // Turning the monitor off was app-only, so macOS would undo it anyway;
+        // doing it here brings the monitor back before the hidden screen goes.
+        store.lidMode.restore()
     }
 
     /// Quitting from the Dock menu or a Cmd-Q while another app is focused
