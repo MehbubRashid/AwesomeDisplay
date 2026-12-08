@@ -49,6 +49,8 @@ final class LidHeadlessMode: ObservableObject {
     private var standIn: VirtualDisplay?
     /// External displays this mode turned off, to turn back on later.
     private var turnedOff: [CGDirectDisplayID] = []
+    /// Notices those monitors being unplugged, which CoreGraphics cannot.
+    private var unplugWatch: DisplayHardware.UnplugWatch?
 
     init(defaults: UserDefaults = .awesomeDisplayShared) {
         self.defaults = defaults
@@ -99,9 +101,15 @@ final class LidHeadlessMode: ObservableObject {
         // The monitor was unplugged while the lid was closed. There is nothing
         // left to stand in for, and keeping the hidden screen would only keep
         // a Mac in a bag from sleeping, so step aside and let macOS decide.
-        if isEngaged, !turnedOff.isEmpty {
-            let online = Set(DisplayRegistry.onlineDisplayIDs())
-            if !turnedOff.contains(where: { online.contains($0) }) { restore() }
+        //
+        // CoreGraphics cannot see this happen: a monitor this mode turned off
+        // has already left its online list, just as an unplugged one does, so
+        // asking it undoes the mode on the very next tick. IOKit still lists
+        // a monitor that is merely off, so the question goes there.
+        if isEngaged,
+            unplugWatch?.allUnplugged(attached: DisplayHardware.attachedExternalMonitors()) == true
+        {
+            restore()
         }
 
         // Act on changes only -- the lid closing, or a monitor appearing while
@@ -178,6 +186,9 @@ final class LidHeadlessMode: ObservableObject {
             return
         }
 
+        // Read IOKit while the monitors are still on: once they are off, it is
+        // the only place that can still tell them from unplugged ones.
+        let attached = DisplayHardware.attachedExternalMonitors()
         for display in externals {
             do {
                 try DisplayArrangement.setEnabled(false, for: display.id, option: .forAppOnly)
@@ -186,6 +197,10 @@ final class LidHeadlessMode: ObservableObject {
                 report(error)
             }
         }
+        unplugWatch = DisplayHardware.UnplugWatch(
+            turningOff: externals.filter { turnedOff.contains($0.id) }
+                .map(DisplayHardware.Identity.init),
+            attached: attached)
         isEngaged = true
     }
 
@@ -201,24 +216,16 @@ final class LidHeadlessMode: ObservableObject {
     /// Turn back on what this mode turned off and remove the hidden screen.
     /// Safe to call when nothing was changed; the app calls it on quit too.
     func restore() {
-        var missed = false
+        // A monitor unplugged in the meantime has nothing to turn back on, so
+        // a failure here is expected then. There is no wider search to fall
+        // back on: a monitor that is off is missing from CoreGraphics' display
+        // lists just like an unplugged one. Anything left dark still comes
+        // back when the app quits, because the switch-off was `.forAppOnly`.
         for id in turnedOff {
-            do {
-                try DisplayArrangement.setEnabled(true, for: id, option: .forAppOnly)
-            } catch {
-                missed = true
-            }
-        }
-        if missed {
-            // A display renumbered while it was off would otherwise stay dark,
-            // so fall back to turning on every external display that is
-            // connected but not drawing.
-            for display in DisplayRegistry.displays()
-            where !display.isBuiltin && !display.isVirtual && !display.isActive {
-                try? DisplayArrangement.setEnabled(true, for: display.id, option: .forAppOnly)
-            }
+            try? DisplayArrangement.setEnabled(true, for: id, option: .forAppOnly)
         }
         turnedOff.removeAll()
+        unplugWatch = nil
 
         // Remove the hidden screen only after the monitor is back, so the
         // desktop always has somewhere to be.

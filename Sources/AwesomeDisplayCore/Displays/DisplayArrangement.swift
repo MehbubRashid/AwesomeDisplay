@@ -154,6 +154,11 @@ public enum DisplayArrangement {
     /// Turn a display off without unplugging it. It stays connected but leaves
     /// the desktop, and its windows move elsewhere.
     ///
+    /// To CoreGraphics a display that is off looks unplugged: it drops out of
+    /// `DisplayRegistry.onlineDisplayIDs()` and `CGDisplayIsOnline` reads
+    /// false. Keep its ID to turn it back on, and ask `DisplayHardware`
+    /// whether it is still attached.
+    ///
     /// `option` defaults to `.forSession`, which is right for a person typing a
     /// command. Pass `.forAppOnly` when the change should not outlive the
     /// calling process: if it quits or crashes, macOS turns the display back

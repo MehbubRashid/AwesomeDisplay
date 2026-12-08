@@ -1,4 +1,5 @@
 import AwesomeDisplayCore
+import CoreGraphics
 import Foundation
 
 /// `awesomedisplay display` -- geometry, power and arrangement.
@@ -16,7 +17,8 @@ struct DisplayCommand: Command {
         awesomedisplay display on|off [--display <sel>]
             Remove a display from the desktop without unplugging it.
             Reverts at logout, so a display that does not come back is
-            recoverable.
+            recoverable. A display that is off is no longer listed: `off`
+            prints the ID that `on --display <id>` takes to bring it back.
 
         awesomedisplay display mirror <source-sel> [--display <sel>]
         awesomedisplay display unmirror [--display <sel>]
@@ -137,6 +139,15 @@ struct DisplayCommand: Command {
     // MARK: Power and mirroring
 
     private func setEnabled(_ enabled: Bool, _ arguments: Arguments) throws {
+        // A display that is off has left every list a selector is matched
+        // against -- to CoreGraphics it looks unplugged -- so `on` also takes
+        // the ID that `off` printed.
+        if enabled, let id = turnedOffDisplay(arguments) {
+            try DisplayArrangement.setEnabled(true, for: id)
+            Output.success("\(CoreDisplayInfo.productName(for: id) ?? "display \(id)") turned on")
+            return
+        }
+
         let display = try targetDisplay(arguments)
         if !enabled, display.isMain, DisplayRegistry.displays().count == 1 {
             throw DisplayError.invalidArgument(
@@ -144,6 +155,25 @@ struct DisplayCommand: Command {
         }
         try DisplayArrangement.setEnabled(enabled, for: display.id)
         Output.success("\(display.name) turned \(enabled ? "on" : "off")")
+        if !enabled {
+            // From here on the display is not listed anywhere, so this is the
+            // moment to say how to bring it back.
+            print(
+                Output.styled(
+                    "Turn it back on with: awesomedisplay display on --display \(display.id)",
+                    .dim))
+        }
+    }
+
+    /// `--display` given as the raw ID of a display that is off: one
+    /// CoreGraphics still knows, but no longer lists as online.
+    private func turnedOffDisplay(_ arguments: Arguments) -> CGDirectDisplayID? {
+        guard let selector = arguments.string("display", "d"),
+            let id = CGDirectDisplayID(selector),
+            !DisplayRegistry.onlineDisplayIDs().contains(id),
+            CGDisplayVendorNumber(id) != 0
+        else { return nil }
+        return id
     }
 
     private func mirror(_ arguments: Arguments) throws {

@@ -7,8 +7,12 @@ public enum DisplayRegistry {
     /// below this.
     private static let capacity = 32
 
-    /// Every display macOS can see, including ones that are online but not
-    /// part of the desktop.
+    /// Every online display: the desktop's, plus mirrored and sleeping ones.
+    ///
+    /// Not a display turned off with `DisplayArrangement.setEnabled(false)`.
+    /// WindowServer handles turning a display off as unplugging it, so it is
+    /// missing here exactly like an unplugged one; `DisplayHardware` can still
+    /// tell the two apart.
     public static func onlineDisplayIDs() -> [CGDirectDisplayID] {
         var ids = [CGDirectDisplayID](repeating: 0, count: capacity)
         var count: UInt32 = 0
