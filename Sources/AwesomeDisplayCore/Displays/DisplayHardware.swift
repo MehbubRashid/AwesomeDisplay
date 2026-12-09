@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import IOKit
 
@@ -135,6 +136,85 @@ public enum DisplayHardware {
             }
             misses = anyAttached ? 0 : misses + 1
             return misses >= Self.readingsToConfirm
+        }
+    }
+
+    /// Monitors this app turned off and has not yet seen come back on, chiefly
+    /// ones that were unplugged when it turned them back on.
+    ///
+    /// macOS ignores turning on a monitor that is not plugged in, yet it keeps
+    /// the switch-off: that stays with the display ID until the app that made
+    /// it quits. Plugged back in, the monitor gets no picture, and many then
+    /// go to standby and wake every few seconds looking for one. So each one
+    /// is kept here until CoreGraphics lists it again, and handed back for
+    /// another try once IOKit sees it attached.
+    public struct LeftOff: Sendable {
+        /// Tries each time the monitor is plugged in. After that it waits for
+        /// the next unplug and plug-in, so a monitor that will not come on is
+        /// not reconfigured every few seconds for as long as it stays attached.
+        public static let triesPerPlugIn = 3
+
+        private struct Monitor: Sendable {
+            let displayID: CGDirectDisplayID
+            let identity: Identity
+            var tries = 0
+        }
+
+        private var monitors: [Monitor] = []
+
+        public init() {}
+
+        public var isEmpty: Bool { monitors.isEmpty }
+
+        /// The displays still waiting to be seen on.
+        public var displayIDs: [CGDirectDisplayID] { monitors.map(\.displayID) }
+
+        /// Keep `displayID` until it is on again. Adding it again starts over.
+        public mutating func add(_ displayID: CGDirectDisplayID, identity: Identity) {
+            forget(displayID)
+            monitors.append(Monitor(displayID: displayID, identity: identity))
+        }
+
+        /// Stop waiting for `displayID`: it is being turned off on purpose.
+        public mutating func forget(_ displayID: CGDirectDisplayID) {
+            monitors.removeAll { $0.displayID == displayID }
+        }
+
+        /// Whether `displayID` gets another try before it is next plugged in.
+        public func hasTriesLeft(for displayID: CGDirectDisplayID) -> Bool {
+            guard let monitor = monitors.first(where: { $0.displayID == displayID }) else {
+                return false
+            }
+            return monitor.tries < Self.triesPerPlugIn
+        }
+
+        /// Take one reading, and return the displays to try turning on now.
+        ///
+        /// - Parameters:
+        ///   - online: the displays CoreGraphics lists as online. One of those
+        ///     is on again, whoever turned it on, and is let go.
+        ///   - attached: what IOKit sees plugged in, or `nil` when it cannot
+        ///     tell. Then nothing is tried.
+        public mutating func displaysToTurnOn(
+            online: [CGDirectDisplayID], attached: [Identity]?
+        ) -> [CGDirectDisplayID] {
+            monitors.removeAll { online.contains($0.displayID) }
+            guard let attached else { return [] }
+
+            var due: [CGDirectDisplayID] = []
+            for index in monitors.indices {
+                let identity = monitors[index].identity
+                guard attached.contains(where: { $0.matches(identity) }) else {
+                    // Unplugged: the next plug-in gets tries of its own.
+                    monitors[index].tries = 0
+                    continue
+                }
+                if monitors[index].tries < Self.triesPerPlugIn {
+                    monitors[index].tries += 1
+                    due.append(monitors[index].displayID)
+                }
+            }
+            return due
         }
     }
 

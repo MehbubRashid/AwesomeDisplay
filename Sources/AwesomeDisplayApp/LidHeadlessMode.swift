@@ -13,13 +13,16 @@ import SwiftUI
 /// switched off in software (it gets no signal and drops into standby) and a
 /// virtual display of the same size takes its place.
 ///
-/// Safety comes from two choices:
+/// Safety comes from three choices:
 ///
 /// * The monitor is turned off with `.forAppOnly`, so if this app quits or
 ///   crashes macOS turns it back on by itself. A dark monitor cannot outlive
 ///   the process that darkened it.
 /// * The monitor is only turned off once the virtual screen is confirmed to be
 ///   part of the desktop, so there is never a moment with no display at all.
+/// * A monitor unplugged while it is off cannot be turned back on, yet macOS
+///   keeps it off once it is plugged in again. So it is watched for, and
+///   turned on as soon as it is back.
 @MainActor
 final class LidHeadlessMode: ObservableObject {
     private static let enabledKey = "lidHeadlessMode"
@@ -48,9 +51,12 @@ final class LidHeadlessMode: ObservableObject {
     /// dropping this reference is what removes it.
     private var standIn: VirtualDisplay?
     /// External displays this mode turned off, to turn back on later.
-    private var turnedOff: [CGDirectDisplayID] = []
+    private var turnedOff: [DisplayInfo] = []
     /// Notices those monitors being unplugged, which CoreGraphics cannot.
     private var unplugWatch: DisplayHardware.UnplugWatch?
+    /// Monitors turned back on but not yet seen on. One that was unplugged at
+    /// the time stays here until it is plugged in again.
+    private var leftOff = DisplayHardware.LeftOff()
 
     init(defaults: UserDefaults = .awesomeDisplayShared) {
         self.defaults = defaults
@@ -88,6 +94,10 @@ final class LidHeadlessMode: ObservableObject {
     // MARK: Lid tracking
 
     private func poll() {
+        // Whatever the lid is doing: a monitor this mode left dark has to be
+        // turned on once it is back, open lid or closed.
+        turnOnReturnedMonitors()
+
         guard let closed = Clamshell.isClosed() else { return }
         let lidChanged = closed != lastLidClosed
         lastLidClosed = closed
@@ -192,15 +202,15 @@ final class LidHeadlessMode: ObservableObject {
         for display in externals {
             do {
                 try DisplayArrangement.setEnabled(false, for: display.id, option: .forAppOnly)
-                turnedOff.append(display.id)
+                turnedOff.append(display)
+                // Off on purpose now, so no longer waiting to be seen on.
+                leftOff.forget(display.id)
             } catch {
                 report(error)
             }
         }
         unplugWatch = DisplayHardware.UnplugWatch(
-            turningOff: externals.filter { turnedOff.contains($0.id) }
-                .map(DisplayHardware.Identity.init),
-            attached: attached)
+            turningOff: turnedOff.map(DisplayHardware.Identity.init), attached: attached)
         isEngaged = true
     }
 
@@ -216,13 +226,14 @@ final class LidHeadlessMode: ObservableObject {
     /// Turn back on what this mode turned off and remove the hidden screen.
     /// Safe to call when nothing was changed; the app calls it on quit too.
     func restore() {
-        // A monitor unplugged in the meantime has nothing to turn back on, so
-        // a failure here is expected then. There is no wider search to fall
-        // back on: a monitor that is off is missing from CoreGraphics' display
-        // lists just like an unplugged one. Anything left dark still comes
-        // back when the app quits, because the switch-off was `.forAppOnly`.
-        for id in turnedOff {
-            try? DisplayArrangement.setEnabled(true, for: id, option: .forAppOnly)
+        for display in turnedOff {
+            // Kept until CoreGraphics lists it again, normally by the next
+            // tick. The reason is a monitor unplugged in the meantime: macOS
+            // ignores turning it on, so a failure here is expected, yet it
+            // keeps the monitor off, and plugged back in it would stay dark
+            // for as long as this app runs. `turnOnReturnedMonitors` retries.
+            leftOff.add(display.id, identity: DisplayHardware.Identity(display))
+            try? DisplayArrangement.setEnabled(true, for: display.id, option: .forAppOnly)
         }
         turnedOff.removeAll()
         unplugWatch = nil
@@ -231,6 +242,25 @@ final class LidHeadlessMode: ObservableObject {
         // desktop always has somewhere to be.
         standIn = nil
         isEngaged = false
+    }
+
+    /// Turn on the monitors `restore()` could not, once IOKit sees them
+    /// plugged in again. Nothing is read while there are none.
+    private func turnOnReturnedMonitors() {
+        guard !leftOff.isEmpty else { return }
+        let due = leftOff.displaysToTurnOn(
+            online: DisplayRegistry.onlineDisplayIDs(),
+            attached: DisplayHardware.attachedExternalMonitors())
+        for id in due {
+            do {
+                try DisplayArrangement.setEnabled(true, for: id, option: .forAppOnly)
+            } catch {
+                // A try can land just as the monitor drops off for a moment
+                // (it fails with 1001), and the next tick tries again. Only
+                // the last try of a plug-in is worth a word.
+                if !leftOff.hasTriesLeft(for: id) { report(error) }
+            }
+        }
     }
 
     // MARK: Helpers

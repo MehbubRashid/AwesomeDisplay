@@ -159,6 +159,11 @@ public enum DisplayArrangement {
     /// false. Keep its ID to turn it back on, and ask `DisplayHardware`
     /// whether it is still attached.
     ///
+    /// Being off also outlasts an unplug. Turning on a display that is not
+    /// plugged in is ignored, yet the display stays off under the same ID:
+    /// plugged back in, it gets no picture until it is turned on again.
+    /// `DisplayHardware.LeftOff` keeps track of those.
+    ///
     /// `option` defaults to `.forSession`, which is right for a person typing a
     /// command. Pass `.forAppOnly` when the change should not outlive the
     /// calling process: if it quits or crashes, macOS turns the display back

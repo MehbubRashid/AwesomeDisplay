@@ -10,6 +10,7 @@ import XCTest
 final class DisplayHardwareTests: XCTestCase {
     private typealias Identity = DisplayHardware.Identity
     private typealias UnplugWatch = DisplayHardware.UnplugWatch
+    private typealias LeftOff = DisplayHardware.LeftOff
 
     /// The LG UltraWide this was worked out on, as CoreGraphics reports it.
     private let lg = Identity(vendorID: 0x1E6D, productID: 0x77A4, serialNumber: 213_569)
@@ -113,5 +114,91 @@ final class DisplayHardwareTests: XCTestCase {
         XCTAssertFalse(watch.allUnplugged(attached: [other]))
         XCTAssertFalse(watch.allUnplugged(attached: []))
         XCTAssertTrue(watch.allUnplugged(attached: []))
+    }
+
+    // MARK: Left off
+
+    /// The bug this exists for: the LG's cable was pulled while it was off,
+    /// so turning it back on did nothing, and plugged in again it stayed dark.
+    func testAMonitorLeftOffIsTurnedOnOncePluggedInAgain() {
+        var leftOff = LeftOff()
+        leftOff.add(3, identity: lg)
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: []), [], "still unplugged")
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [other]), [])
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [lg, other]), [3])
+    }
+
+    /// The usual case: turned back on with the lid open, it is listed online
+    /// by the next reading and nothing more is tried.
+    func testAMonitorSeenOnAgainIsLetGo() {
+        var leftOff = LeftOff()
+        leftOff.add(3, identity: lg)
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1, 3], attached: [lg]), [])
+        XCTAssertTrue(leftOff.isEmpty)
+    }
+
+    func testTriesStopUntilTheMonitorIsPluggedInAgain() {
+        var leftOff = LeftOff()
+        leftOff.add(3, identity: lg)
+        for _ in 0..<LeftOff.triesPerPlugIn {
+            XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [lg]), [3])
+        }
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [lg]), [], "out of tries")
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: []), [], "unplugged")
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [lg]), [3], "back")
+        XCTAssertEqual(leftOff.displayIDs, [3], "kept until seen on")
+    }
+
+    /// Live, the first try can land just as a monitor with no picture drops
+    /// off for a moment; only a plug-in's last try is worth reporting.
+    func testKnowsWhenAPlugInIsOutOfTries() {
+        var leftOff = LeftOff()
+        leftOff.add(3, identity: lg)
+        for _ in 1..<LeftOff.triesPerPlugIn {
+            XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [lg]), [3])
+            XCTAssertTrue(leftOff.hasTriesLeft(for: 3))
+        }
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [lg]), [3])
+        XCTAssertFalse(leftOff.hasTriesLeft(for: 3))
+        XCTAssertFalse(leftOff.hasTriesLeft(for: 9), "not waited for")
+    }
+
+    func testAReadingThatCannotTellTriesNothing() {
+        var leftOff = LeftOff()
+        leftOff.add(3, identity: lg)
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: nil), [])
+        XCTAssertEqual(leftOff.displayIDs, [3])
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1, 3], attached: nil), [])
+        XCTAssertTrue(leftOff.isEmpty, "seen on, even without IOKit")
+    }
+
+    func testOnlyTheMonitorThatIsBackIsTried() {
+        var leftOff = LeftOff()
+        leftOff.add(3, identity: lg)
+        leftOff.add(5, identity: other)
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [other]), [5])
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1, 5], attached: [lg, other]), [3])
+        XCTAssertEqual(leftOff.displayIDs, [3])
+    }
+
+    /// Closing the lid again right after opening it turns the monitor off on
+    /// purpose; that must not be undone on the next reading.
+    func testAMonitorTurnedOffOnPurposeIsForgotten() {
+        var leftOff = LeftOff()
+        leftOff.add(3, identity: lg)
+        leftOff.forget(3)
+        XCTAssertTrue(leftOff.isEmpty)
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [lg]), [])
+    }
+
+    func testAddingAgainStartsOver() {
+        var leftOff = LeftOff()
+        leftOff.add(3, identity: lg)
+        for _ in 0..<LeftOff.triesPerPlugIn {
+            _ = leftOff.displaysToTurnOn(online: [], attached: [lg])
+        }
+        leftOff.add(3, identity: lg)
+        XCTAssertEqual(leftOff.displayIDs, [3])
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [], attached: [lg]), [3])
     }
 }
