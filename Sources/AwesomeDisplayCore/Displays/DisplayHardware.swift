@@ -103,6 +103,18 @@ public enum DisplayHardware {
         /// for a moment, for instance as it goes into standby.
         public static let readingsToConfirm = 2
 
+        /// What one reading says.
+        public enum Reading: Equatable, Sendable {
+            /// Nothing new: still attached, or missing too briefly to tell.
+            case unchanged
+            /// Missing for `readingsToConfirm` readings in a row.
+            case unplugged
+            /// Missing for a moment and back. That is what a blink in the
+            /// monitor's power looks like, and the monitor comes back with no
+            /// picture: being turned off is not the same as staying off.
+            case cameBack
+        }
+
         /// The monitors watched, as IOKit described them when the watch began.
         public let monitors: [Identity]
         private var misses = 0
@@ -124,18 +136,23 @@ public enum DisplayHardware {
         }
 
         /// Take one reading of what is attached, `nil` when IOKit cannot tell.
-        /// Returns `true` once no watched monitor has been attached for
-        /// `readingsToConfirm` readings in a row.
-        public mutating func allUnplugged(attached: [Identity]?) -> Bool {
+        /// The watched monitors count as one: unplugged only once none of
+        /// them has been attached for `readingsToConfirm` readings in a row,
+        /// back as soon as any of them is again.
+        public mutating func read(attached: [Identity]?) -> Reading {
             guard let attached else {
                 misses = 0
-                return false
+                return .unchanged
             }
             let anyAttached = monitors.contains { monitor in
                 attached.contains { $0.matches(monitor) }
             }
-            misses = anyAttached ? 0 : misses + 1
-            return misses >= Self.readingsToConfirm
+            if anyAttached {
+                defer { misses = 0 }
+                return misses > 0 ? .cameBack : .unchanged
+            }
+            misses += 1
+            return misses >= Self.readingsToConfirm ? .unplugged : .unchanged
         }
     }
 
@@ -150,14 +167,17 @@ public enum DisplayHardware {
     /// another try once IOKit sees it attached.
     public struct LeftOff: Sendable {
         /// Tries each time the monitor is plugged in. After that it waits for
-        /// the next unplug and plug-in, so a monitor that will not come on is
-        /// not reconfigured every few seconds for as long as it stays attached.
+        /// the next unplug and plug-in, or for the lid to move, so a monitor
+        /// that will not come on is not reconfigured every few seconds for as
+        /// long as it stays attached.
         public static let triesPerPlugIn = 3
 
         private struct Monitor: Sendable {
             let displayID: CGDirectDisplayID
             let identity: Identity
             var tries = 0
+            /// Readings in a row that did not see it.
+            var misses = 0
         }
 
         private var monitors: [Monitor] = []
@@ -205,16 +225,30 @@ public enum DisplayHardware {
             for index in monitors.indices {
                 let identity = monitors[index].identity
                 guard attached.contains(where: { $0.matches(identity) }) else {
-                    // Unplugged: the next plug-in gets tries of its own.
-                    monitors[index].tries = 0
+                    // Unplugged, so the next plug-in gets tries of its own;
+                    // but only once it stays away. A monitor with no picture
+                    // drops out for a second every ten or so, and that is
+                    // not a new plug-in.
+                    monitors[index].misses += 1
+                    if monitors[index].misses >= UnplugWatch.readingsToConfirm {
+                        monitors[index].tries = 0
+                    }
                     continue
                 }
+                monitors[index].misses = 0
                 if monitors[index].tries < Self.triesPerPlugIn {
                     monitors[index].tries += 1
                     due.append(monitors[index].displayID)
                 }
             }
             return due
+        }
+
+        /// Give every monitor its tries back. For when the lid moves: that
+        /// wakes or sleeps the displays, so earlier tries say nothing about
+        /// the next ones.
+        public mutating func resetTries() {
+            for index in monitors.indices { monitors[index].tries = 0 }
         }
     }
 

@@ -1,7 +1,13 @@
 import AppKit
 import AwesomeDisplayCore
 import CoreGraphics
+import IOKit.pwr_mgt
 import SwiftUI
+import os
+
+/// What lid mode decided and when, to read next to WindowServer's log:
+/// `log show --predicate 'subsystem == "pro.awesomedisplay.AwesomeDisplay"'`.
+private let logger = Logger(subsystem: "pro.awesomedisplay.AwesomeDisplay", category: "lid-mode")
 
 /// "Lid closed" mode: close the lid and the external displays go dark, while a
 /// hidden virtual screen keeps a desktop alive for remote access.
@@ -22,7 +28,9 @@ import SwiftUI
 ///   part of the desktop, so there is never a moment with no display at all.
 /// * A monitor unplugged while it is off cannot be turned back on, yet macOS
 ///   keeps it off once it is plugged in again. So it is watched for, and
-///   turned on as soon as it is back.
+///   turned on as soon as it is back. With the lid still closed it is then
+///   switched off again, cleanly: back from a power cut with no picture, a
+///   monitor keeps lighting up every few seconds looking for one.
 @MainActor
 final class LidHeadlessMode: ObservableObject {
     private static let enabledKey = "lidHeadlessMode"
@@ -49,7 +57,15 @@ final class LidHeadlessMode: ObservableObject {
 
     /// The hidden screen. A `VirtualDisplay` exists only while it is held, so
     /// dropping this reference is what removes it.
-    private var standIn: VirtualDisplay?
+    private var standIn: VirtualDisplay? {
+        didSet { if standIn == nil { standInToken = nil } }
+    }
+    /// Names the current hidden screen, so a teardown callback can tell
+    /// whether it is about that screen or one this mode already dropped.
+    private var standInToken: UUID?
+    /// The last hidden screen's shape, for bringing one back while no
+    /// monitor is on to take the size from.
+    private var lastStandInSpecification: VirtualDisplay.Specification?
     /// External displays this mode turned off, to turn back on later.
     private var turnedOff: [DisplayInfo] = []
     /// Notices those monitors being unplugged, which CoreGraphics cannot.
@@ -94,13 +110,16 @@ final class LidHeadlessMode: ObservableObject {
     // MARK: Lid tracking
 
     private func poll() {
-        // Whatever the lid is doing: a monitor this mode left dark has to be
-        // turned on once it is back, open lid or closed.
-        turnOnReturnedMonitors()
-
         guard let closed = Clamshell.isClosed() else { return }
         let lidChanged = closed != lastLidClosed
         lastLidClosed = closed
+        // Moving the lid wakes or sleeps the displays, so a monitor still
+        // waiting to be turned on deserves fresh tries.
+        if lidChanged { leftOff.resetTries() }
+
+        // Whatever the lid is doing: a monitor this mode left dark has to be
+        // brought back once it is plugged in again.
+        bringBackReturnedMonitors(lidClosed: closed)
 
         guard closed else {
             if lidChanged { disengage() }
@@ -116,10 +135,23 @@ final class LidHeadlessMode: ObservableObject {
         // has already left its online list, just as an unplugged one does, so
         // asking it undoes the mode on the very next tick. IOKit still lists
         // a monitor that is merely off, so the question goes there.
-        if isEngaged,
-            unplugWatch?.allUnplugged(attached: DisplayHardware.attachedExternalMonitors()) == true
-        {
-            restore()
+        if isEngaged {
+            switch unplugWatch?.read(attached: DisplayHardware.attachedExternalMonitors()) {
+            case .unplugged?:
+                logger.notice("Monitors gone: stepping aside")
+                restore()
+            case .cameBack?:
+                // Gone for a moment and back: its power blinked, say. It comes
+                // back with no picture and, given none, keeps lighting up
+                // looking for one. So turn it on and switch it off again,
+                // keeping the hidden screen so the displays stay awake.
+                logger.notice("Monitor blinked: turning it on and off again")
+                let returning = turnedOff.map(\.id)
+                restore(keepingStandIn: true)
+                engage(turningOnFirst: returning)
+            case .unchanged?, nil:
+                break
+            }
         }
 
         // Act on changes only -- the lid closing, or a monitor appearing while
@@ -135,36 +167,29 @@ final class LidHeadlessMode: ObservableObject {
 
     // MARK: Engaging
 
-    private func engage() {
+    /// - Parameter returning: monitors to turn on before everything is
+    ///   switched off: ones this mode had off that are plugged in again.
+    private func engage(turningOnFirst returning: [CGDirectDisplayID] = []) {
         guard !isEngaged, transition == nil else { return }
         generation += 1
         let current = generation
         transition = Task { [weak self] in
-            await self?.performEngage(generation: current)
+            await self?.performEngage(turningOnFirst: returning)
             if self?.generation == current { self?.transition = nil }
         }
     }
 
-    private func performEngage(generation current: Int) async {
-        let externals = activeExternalDisplays()
+    private func performEngage(turningOnFirst returning: [CGDirectDisplayID]) async {
         // No monitor (the cable is unplugged, say): there is nothing to turn
         // off, so leave the closed lid to macOS and let the Mac sleep as usual.
-        guard !externals.isEmpty else { return }
+        let monitor = activeExternalDisplays().first
+        guard monitor != nil || !returning.isEmpty else { return }
 
         if standIn == nil {
             do {
-                standIn = try VirtualDisplay(Self.specification(standingInFor: externals.first)) {
-                    [weak self] in
-                    // macOS tore the screen down on its own. With the monitor
-                    // off that would leave no display at all, so undo
-                    // everything rather than keep half the arrangement. A
-                    // teardown we caused ourselves arrives with an old
-                    // generation and is ignored.
-                    Task { @MainActor in
-                        guard let self, self.generation == current else { return }
-                        self.restore()
-                    }
-                }
+                try makeStandIn(
+                    monitor.map(Self.specification(standingInFor:))
+                        ?? lastStandInSpecification ?? Self.specification(standingInFor: nil))
             } catch {
                 report(error)
                 return
@@ -176,7 +201,7 @@ final class LidHeadlessMode: ObservableObject {
         var isReady = false
         for _ in 0..<30 {
             if Task.isCancelled { return }
-            if let id = standIn?.displayID, CGDisplayIsActive(id) != 0 {
+            if let id = standIn?.displayID, Self.isActive(id) {
                 isReady = true
                 break
             }
@@ -190,8 +215,39 @@ final class LidHeadlessMode: ObservableObject {
         }
         if Task.isCancelled { return }
 
+        if !returning.isEmpty {
+            // With the lid closed and no screen left, macOS may have put its
+            // displays to sleep, and asleep it ignores a monitor coming back.
+            // Wake them, as a key press would, and turn the monitors on.
+            logger.notice("Bringing back \(returning, privacy: .public): waking the displays")
+            Self.wakeDisplays()
+            let cameOn = await turnOn(returning)
+            logger.notice("\(cameOn ? "On" : "Not on after 5 s", privacy: .public)")
+            // A moment with a picture before switching it off again: about a
+            // second is what was seen to settle the LG into standby.
+            try? await Task.sleep(for: .seconds(1))
+            if Task.isCancelled { return }
+        }
+
         // The lid may have opened while we waited.
         guard Clamshell.isClosed() == true, isEnabled else {
+            standIn = nil
+            return
+        }
+
+        // macOS can tear the hidden screen down at any time, and then nothing
+        // would be left to show the desktop; its callback restores everything.
+        guard let id = standIn?.displayID, Self.isActive(id) else {
+            logger.notice("Hidden screen gone before switching off")
+            return
+        }
+
+        // Whatever is on now, a monitor just turned on included.
+        let externals = activeExternalDisplays()
+        guard !externals.isEmpty else {
+            // Nothing to stand in for after all. A monitor still waiting to be
+            // turned on gets another try on a later tick.
+            logger.notice("No monitor on to switch off: removing the hidden screen")
             standIn = nil
             return
         }
@@ -212,6 +268,7 @@ final class LidHeadlessMode: ObservableObject {
         unplugWatch = DisplayHardware.UnplugWatch(
             turningOff: turnedOff.map(DisplayHardware.Identity.init), attached: attached)
         isEngaged = true
+        logger.notice("Engaged: switched off \(self.turnedOff.map(\.id), privacy: .public)")
     }
 
     // MARK: Disengaging
@@ -226,31 +283,49 @@ final class LidHeadlessMode: ObservableObject {
     /// Turn back on what this mode turned off and remove the hidden screen.
     /// Safe to call when nothing was changed; the app calls it on quit too.
     func restore() {
+        restore(keepingStandIn: false)
+    }
+
+    /// - Parameter keepingStandIn: leave the hidden screen up, so the
+    ///   displays stay awake while the monitors are brought back.
+    private func restore(keepingStandIn: Bool) {
         for display in turnedOff {
             // Kept until CoreGraphics lists it again, normally by the next
             // tick. The reason is a monitor unplugged in the meantime: macOS
             // ignores turning it on, so a failure here is expected, yet it
             // keeps the monitor off, and plugged back in it would stay dark
-            // for as long as this app runs. `turnOnReturnedMonitors` retries.
+            // for as long as this app runs. `bringBackReturnedMonitors` retries.
             leftOff.add(display.id, identity: DisplayHardware.Identity(display))
             try? DisplayArrangement.setEnabled(true, for: display.id, option: .forAppOnly)
         }
         turnedOff.removeAll()
         unplugWatch = nil
+        isEngaged = false
 
         // Remove the hidden screen only after the monitor is back, so the
         // desktop always has somewhere to be.
-        standIn = nil
-        isEngaged = false
+        if !keepingStandIn { standIn = nil }
     }
 
-    /// Turn on the monitors `restore()` could not, once IOKit sees them
-    /// plugged in again. Nothing is read while there are none.
-    private func turnOnReturnedMonitors() {
-        guard !leftOff.isEmpty else { return }
+    /// Bring back the monitors `restore()` could not turn on, once IOKit sees
+    /// them plugged in again. Nothing is read while there are none.
+    private func bringBackReturnedMonitors(lidClosed: Bool) {
+        // An engage under way is already bringing them back.
+        guard !leftOff.isEmpty, transition == nil else { return }
         let due = leftOff.displaysToTurnOn(
             online: DisplayRegistry.onlineDisplayIDs(),
             attached: DisplayHardware.attachedExternalMonitors())
+        guard !due.isEmpty else { return }
+        logger.notice("Monitor \(due, privacy: .public) back, lid \(lidClosed ? "closed" : "open", privacy: .public)")
+
+        // With the lid closed this mode wants them off, but leaving them off
+        // is not enough: back from a power cut with no picture, a monitor
+        // keeps lighting up looking for one. So they are turned on and then
+        // switched off cleanly, the way closing the lid does it.
+        if lidClosed, isEnabled, !isEngaged {
+            engage(turningOnFirst: due)
+            return
+        }
         for id in due {
             do {
                 try DisplayArrangement.setEnabled(true, for: id, option: .forAppOnly)
@@ -264,6 +339,66 @@ final class LidHeadlessMode: ObservableObject {
     }
 
     // MARK: Helpers
+
+    /// Create the hidden screen.
+    private func makeStandIn(_ specification: VirtualDisplay.Specification) throws {
+        let token = UUID()
+        standIn = try VirtualDisplay(specification) { [weak self] in
+            // macOS tore the screen down on its own. With the monitor off that
+            // would leave no display at all, so undo everything rather than
+            // keep half the arrangement. A teardown this mode caused itself
+            // finds the token gone and is ignored.
+            Task { @MainActor in
+                guard let self, self.standInToken == token else { return }
+                self.restore()
+            }
+        }
+        standInToken = token
+        lastStandInSpecification = specification
+    }
+
+    /// Turn on monitors that are plugged in but off, and wait for them to
+    /// join the desktop: up to five seconds, asking again every second, as
+    /// the first asks can come before the displays have woken. Returns
+    /// whether they all did.
+    private func turnOn(_ ids: [CGDirectDisplayID]) async -> Bool {
+        for _ in 0..<5 {
+            for id in ids where !Self.isActive(id) {
+                // A failure only means "not yet"; it is asked again.
+                try? DisplayArrangement.setEnabled(true, for: id, option: .forAppOnly)
+            }
+            for _ in 0..<10 {
+                if ids.allSatisfy(Self.isActive) { return true }
+                if Task.isCancelled { return false }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        return false
+    }
+
+    /// Whether a display is part of the desktop right now. Not
+    /// `CGDisplayIsActive(id) != 0`: for a display CoreGraphics does not
+    /// know, as it did not know the LG after the Mac slept through a power
+    /// cut, that returns -1, which reads as on.
+    private static func isActive(_ id: CGDirectDisplayID) -> Bool {
+        DisplayRegistry.activeDisplayIDs().contains(id)
+    }
+
+    /// Wake the displays, as a key press would. With the lid closed that
+    /// lights nothing by itself: the built-in screen stays off, and a monitor
+    /// shows only what it is then given.
+    private static func wakeDisplays() {
+        var assertion = IOPMAssertionID(0)
+        let result = IOPMAssertionDeclareUserActivity(
+            "AwesomeDisplay lid-closed mode" as CFString, kIOPMUserActiveLocal, &assertion)
+        guard result == kIOReturnSuccess else { return }
+        // Only the wake is wanted. Held, the assertion would keep the displays
+        // awake for as long as the energy settings allow.
+        let held = assertion
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+            IOPMAssertionRelease(held)
+        }
+    }
 
     /// Physical external monitors that are currently drawing a desktop.
     private func activeExternalDisplays() -> [DisplayInfo] {

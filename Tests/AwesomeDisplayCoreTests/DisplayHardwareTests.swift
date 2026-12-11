@@ -80,40 +80,50 @@ final class DisplayHardwareTests: XCTestCase {
     func testAMonitorThatIsOnlyOffIsNeverUnplugged() throws {
         var watch = try XCTUnwrap(UnplugWatch(turningOff: [lg], attached: [lg]))
         for _ in 0..<10 {
-            XCTAssertFalse(watch.allUnplugged(attached: [lg]))
+            XCTAssertEqual(watch.read(attached: [lg]), .unchanged)
         }
     }
 
     func testAnUnplugIsConfirmedByReadingsInARow() throws {
         var watch = try XCTUnwrap(UnplugWatch(turningOff: [lg], attached: [lg]))
         for _ in 1..<UnplugWatch.readingsToConfirm {
-            XCTAssertFalse(watch.allUnplugged(attached: []))
+            XCTAssertEqual(watch.read(attached: []), .unchanged)
         }
-        XCTAssertTrue(watch.allUnplugged(attached: []))
+        XCTAssertEqual(watch.read(attached: []), .unplugged)
     }
 
     func testAMonitorThatComesBackStartsTheCountAgain() throws {
         var watch = try XCTUnwrap(UnplugWatch(turningOff: [lg], attached: [lg]))
-        XCTAssertFalse(watch.allUnplugged(attached: []))
-        XCTAssertFalse(watch.allUnplugged(attached: [lg]))
-        XCTAssertFalse(watch.allUnplugged(attached: []))
-        XCTAssertTrue(watch.allUnplugged(attached: []))
+        XCTAssertEqual(watch.read(attached: []), .unchanged)
+        XCTAssertEqual(watch.read(attached: [lg]), .cameBack)
+        XCTAssertEqual(watch.read(attached: []), .unchanged)
+        XCTAssertEqual(watch.read(attached: []), .unplugged)
+    }
+
+    /// The LG's power blinking: gone for a reading, then back with no
+    /// picture, which needs it turned on and off again. Said once.
+    func testAMonitorBackFromABlinkIsReportedOnce() throws {
+        var watch = try XCTUnwrap(UnplugWatch(turningOff: [lg], attached: [lg]))
+        XCTAssertEqual(watch.read(attached: [lg]), .unchanged)
+        XCTAssertEqual(watch.read(attached: []), .unchanged)
+        XCTAssertEqual(watch.read(attached: [lg]), .cameBack)
+        XCTAssertEqual(watch.read(attached: [lg]), .unchanged)
     }
 
     func testAReadingThatCannotTellIsNotAMiss() throws {
         var watch = try XCTUnwrap(UnplugWatch(turningOff: [lg], attached: [lg]))
-        XCTAssertFalse(watch.allUnplugged(attached: []))
-        XCTAssertFalse(watch.allUnplugged(attached: nil))
-        XCTAssertFalse(watch.allUnplugged(attached: []))
-        XCTAssertTrue(watch.allUnplugged(attached: []))
+        XCTAssertEqual(watch.read(attached: []), .unchanged)
+        XCTAssertEqual(watch.read(attached: nil), .unchanged)
+        XCTAssertEqual(watch.read(attached: []), .unchanged)
+        XCTAssertEqual(watch.read(attached: []), .unplugged)
     }
 
     func testOneOfTwoMonitorsUnpluggedIsNotAllOfThem() throws {
         var watch = try XCTUnwrap(UnplugWatch(turningOff: [lg, other], attached: [lg, other]))
-        XCTAssertFalse(watch.allUnplugged(attached: [other]))
-        XCTAssertFalse(watch.allUnplugged(attached: [other]))
-        XCTAssertFalse(watch.allUnplugged(attached: []))
-        XCTAssertTrue(watch.allUnplugged(attached: []))
+        XCTAssertEqual(watch.read(attached: [other]), .unchanged)
+        XCTAssertEqual(watch.read(attached: [other]), .unchanged)
+        XCTAssertEqual(watch.read(attached: []), .unchanged)
+        XCTAssertEqual(watch.read(attached: []), .unplugged)
     }
 
     // MARK: Left off
@@ -144,9 +154,36 @@ final class DisplayHardwareTests: XCTestCase {
             XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [lg]), [3])
         }
         XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [lg]), [], "out of tries")
-        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: []), [], "unplugged")
+        for _ in 0..<UnplugWatch.readingsToConfirm {
+            XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: []), [], "unplugged")
+        }
         XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [lg]), [3], "back")
         XCTAssertEqual(leftOff.displayIDs, [3], "kept until seen on")
+    }
+
+    /// The 261 tries of 2026-12-11: a monitor with no picture drops out for
+    /// a second every ten or so, and each return counted as a new plug-in.
+    func testDroppingOutForAMomentIsNotANewPlugIn() {
+        var leftOff = LeftOff()
+        leftOff.add(3, identity: lg)
+        var tries = 0
+        for _ in 0..<20 {
+            tries += leftOff.displaysToTurnOn(online: [1], attached: [lg]).count
+            tries += leftOff.displaysToTurnOn(online: [1], attached: [lg]).count
+            tries += leftOff.displaysToTurnOn(online: [1], attached: []).count
+        }
+        XCTAssertEqual(tries, LeftOff.triesPerPlugIn)
+    }
+
+    func testMovingTheLidGivesFreshTries() {
+        var leftOff = LeftOff()
+        leftOff.add(3, identity: lg)
+        for _ in 0..<LeftOff.triesPerPlugIn {
+            _ = leftOff.displaysToTurnOn(online: [1], attached: [lg])
+        }
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [lg]), [])
+        leftOff.resetTries()
+        XCTAssertEqual(leftOff.displaysToTurnOn(online: [1], attached: [lg]), [3])
     }
 
     /// Live, the first try can land just as a monitor with no picture drops
